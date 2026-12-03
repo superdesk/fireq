@@ -304,12 +304,59 @@ def _call(cmd, isolate=False, timeout=None, **kw):
     with _jobs_lock:
         _jobs[proc.pid] = proc
     try:
-        return proc.wait(timeout)
+        code = proc.wait(timeout)
     except sp.TimeoutExpired:
         kill_job(proc)
-        return TIMED_OUT
-    finally:
+        code = TIMED_OUT
+
+    # A job of a run that is being terminated stays tracked for `stop_jobs`.
+    if not (_terminating.is_set() and job_alive(proc)):
         with _jobs_lock:
+            _jobs.pop(proc.pid, None)
+    return code
+
+
+def job_alive(proc):
+    """True while the process group of a job shell has a member left."""
+    # An exited shell counts as a member until it is waited for.
+    proc.poll()
+    try:
+        os.killpg(proc.pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def wait_jobs(procs, timeout):
+    """Wait until the jobs in `procs` are gone, return the ones that are not."""
+    deadline = time.time() + timeout
+    while True:
+        procs = [proc for proc in procs if job_alive(proc)]
+        if not procs or time.time() >= deadline:
+            return procs
+        time.sleep(0.1)
+
+
+def end_jobs(procs, timeout, kill_timeout=10):
+    """Wait for signalled jobs to end, SIGKILL what is left after `timeout`.
+
+    A job has ended when its process group is empty: a child that ignores
+    SIGTERM outlives the job shell.
+    """
+    left = wait_jobs(procs, timeout)
+    for proc in left:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    # Bounded, so a process that is slow to die cannot hold the run forever.
+    left = wait_jobs(left, kill_timeout)
+    if left:
+        log.error('jobs still alive after SIGKILL: %s', [proc.pid for proc in left])
+
+    with _jobs_lock:
+        for proc in procs:
             _jobs.pop(proc.pid, None)
 
 
@@ -317,13 +364,9 @@ def kill_job(proc, timeout=30):
     """SIGTERM a job shell and its children, SIGKILL them after `timeout`."""
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout)
-        except sp.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
     except ProcessLookupError:
         pass
+    end_jobs([proc], timeout)
 
 
 def signal_jobs():
@@ -343,25 +386,25 @@ def signal_jobs():
 
 
 def stop_jobs(timeout=60):
-    """Stop all running job shells and wait for them, SIGKILL after `timeout`.
+    """Stop all running jobs and wait for them, SIGKILL after `timeout`.
 
     Do not call it from a signal handler: the interrupted frame may be inside
     `Popen.wait` on the same process, and waiting again there can deadlock.
     """
-    signal_jobs()
-    with _jobs_lock:
-        procs = list(_jobs.values())
-
-    deadline = time.time() + timeout
-    for proc in procs:
-        try:
-            proc.wait(max(0, deadline - time.time()))
-        except sp.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+    # A second SIGTERM or SIGINT must not end the wait: its handler raises.
+    # Handlers can only be changed in the main thread.
+    signals = ()
+    if threading.current_thread() is threading.main_thread():
+        signals = (signal.SIGINT, signal.SIGTERM)
+    handlers = [(s, signal.signal(s, signal.SIG_IGN)) for s in signals]
+    try:
+        signal_jobs()
+        with _jobs_lock:
+            procs = list(_jobs.values())
+        end_jobs(procs, timeout)
+    finally:
+        for s, handler in handlers:
+            signal.signal(s, handler)
 
 
 def lxd_busy(operations, uid):
@@ -492,6 +535,8 @@ def run_jobs_with_lock(scope, ref, *a, **kw):
         raise SystemExit('Terminated.')
     signal.signal(signal.SIGINT, terminate)
     signal.signal(signal.SIGTERM, terminate)
+    # A `gh-pull` worker process runs one ref after another.
+    _terminating.clear()
 
     with lock.kill_previous('fire_run_jobs:{0.uid}:'.format(ref)):
         try:
@@ -604,35 +649,39 @@ def run_jobs(ref, targets=None, all=False):
     # A run holds its slot from the build until its last job has ended.
     slots = Path(conf['tmp_root']) / 'slots'
     with lock.run_slot(slots, conf['max_runs'], waiting=queued):
-        code = run_job(target, '{{>ci-build.sh}}', ctx, logs)
-        if code != 0:
-            log.error('%s %s', target, ctx['uid'])
-            raise SystemExit(code)
-        codes.append((target, code))
+        try:
+            code = run_job(target, '{{>ci-build.sh}}', ctx, logs)
+            if code != 0:
+                log.error('%s %s', target, ctx['uid'])
+                raise SystemExit(code)
+            codes.append((target, code))
 
-        jobs = {}
-        with futures.ThreadPoolExecutor() as pool:
-            target = 'www'
-            if target in targets:
-                targets.remove(target)
-                j = pool.submit(run_job, target, '{{>ci-www.sh}}', ctx, logs, True)
-                jobs[j] = target
+            jobs = {}
+            with futures.ThreadPoolExecutor() as pool:
+                target = 'www'
+                if target in targets:
+                    targets.remove(target)
+                    j = pool.submit(run_job, target, '{{>ci-www.sh}}', ctx, logs, True)
+                    jobs[j] = target
 
-            for target in targets:
-                ctx = dict(ctx, db_host='localhost', testing=1)
-                inner = endpoint('{{>%s.sh}}' % target, expand=ctx)
-                c = dict(ctx, target=target, inner=inner)
-                j = pool.submit(run_job, target, '{{>ci-check.sh}}', c, logs, True)
-                jobs[j] = target
+                for target in targets:
+                    ctx = dict(ctx, db_host='localhost', testing=1)
+                    inner = endpoint('{{>%s.sh}}' % target, expand=ctx)
+                    c = dict(ctx, target=target, inner=inner)
+                    j = pool.submit(run_job, target, '{{>ci-check.sh}}', c, logs, True)
+                    jobs[j] = target
 
-        for f in futures.as_completed(jobs):
-            target = jobs[f]
-            try:
-                code = f.result()
-            except Exception as exc:
-                log.exception('%s ctx=%s', exc, pretty_json(ctx))
-            else:
-                codes.append((target, code))
+            for f in futures.as_completed(jobs):
+                target = jobs[f]
+                try:
+                    code = f.result()
+                except Exception as exc:
+                    log.exception('%s ctx=%s', exc, pretty_json(ctx))
+                else:
+                    codes.append((target, code))
+        finally:
+            # No job of this run may be running when the slot is freed.
+            stop_jobs()
 
     code = 1 if [i[1] for i in codes if i[1] != 0] else 0
     state = 'failure' if code else 'success'
