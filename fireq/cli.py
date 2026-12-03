@@ -291,7 +291,12 @@ _jobs_lock = threading.Lock()
 _terminating = threading.Event()
 
 
-def _call(cmd, isolate=False, **kw):
+# Exit code of a job stopped for running longer than its timeout, the same
+# code the `timeout` command uses.
+TIMED_OUT = 124
+
+
+def _call(cmd, isolate=False, timeout=None, **kw):
     if not isolate:
         return sp.call(cmd, **kw)
 
@@ -299,10 +304,26 @@ def _call(cmd, isolate=False, **kw):
     with _jobs_lock:
         _jobs[proc.pid] = proc
     try:
-        return proc.wait()
+        return proc.wait(timeout)
+    except sp.TimeoutExpired:
+        kill_job(proc)
+        return TIMED_OUT
     finally:
         with _jobs_lock:
             _jobs.pop(proc.pid, None)
+
+
+def kill_job(proc, timeout=30):
+    """SIGTERM a job shell and its children, SIGKILL them after `timeout`."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout)
+        except sp.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+    except ProcessLookupError:
+        pass
 
 
 def signal_jobs():
@@ -390,7 +411,7 @@ def wait_for_lxd(uid, timeout=600):
         time.sleep(5)
 
 
-def sh(cmd, log_file=None, exit=True, header=True, quiet=False, env=None, isolate=False):
+def sh(cmd, log_file=None, exit=True, header=True, quiet=False, env=None, isolate=False, timeout=None):
     if header:
         cmd = 'set -eux\n%s' % cmd
     if env:
@@ -414,9 +435,9 @@ def sh(cmd, log_file=None, exit=True, header=True, quiet=False, env=None, isolat
         with tempfile.NamedTemporaryFile('w', encoding='utf-8') as tmp:
             tmp.write(cmd)
             tmp.flush()
-            code = _call('/bin/bash {}'.format(tmp.name), isolate, shell=True)
+            code = _call('/bin/bash {}'.format(tmp.name), isolate, timeout, shell=True)
     else:
-        code = _call(cmd, isolate, executable='/bin/bash', shell=True)
+        code = _call(cmd, isolate, timeout, executable='/bin/bash', shell=True)
 
     if exit and code:
         raise SystemExit(code)
@@ -433,9 +454,14 @@ def run_job(target, tpl, ctx, logs, lxc_clean=False):
     logs.file(target + '.sh').write_text(cmd)
     error, code = 'terminated', 1
     try:
-        code = sh(cmd, log_file, exit=False, quiet=True, isolate=True)
+        # A job that hangs would otherwise keep its run slot forever.
+        timeout = conf['job_timeout'] * 60 or None
+        code = sh(cmd, log_file, exit=False, quiet=True, isolate=True, timeout=timeout)
         if _terminating.is_set():
             error = 'terminated'
+        elif code == TIMED_OUT:
+            error = 'stopped after %s minutes' % conf['job_timeout']
+            sh('echo "fireq: %s"' % error, log_file, exit=False, quiet=True)
         else:
             error = None if code == 0 else 'failure: code=%s' % code
     except Exception as e:

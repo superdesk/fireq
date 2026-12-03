@@ -11,7 +11,9 @@ from fireq.lock import wait_exit
 
 
 @pytest.fixture(autouse=True)
-def reset_terminating():
+def reset_terminating(monkeypatch):
+    # A `--dry-run` test that ran earlier leaves the flag set, and then no job starts.
+    monkeypatch.setattr(cli, 'dry_run', False)
     cli._terminating.clear()
     yield
     cli._terminating.clear()
@@ -153,3 +155,24 @@ def test_run_slot_is_freed_when_its_process_is_killed(tmp_path):
     proc.wait(10)
 
     assert waited == [1]
+
+
+def test_job_is_stopped_with_its_children_after_the_timeout(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli, 'sp', sp)
+    marker = tmp_path / 'still-running'
+    started = time.time()
+
+    cmd = '(sleep 2; touch %s) & wait' % marker
+    code = cli.sh(cmd, exit=False, quiet=True, isolate=True, timeout=0.5)
+
+    assert code == cli.TIMED_OUT
+    assert time.time() - started < 2
+    assert not cli._jobs
+    time.sleep(2)
+    assert not marker.exists()
+
+
+def test_job_within_its_timeout_keeps_its_exit_code(monkeypatch):
+    monkeypatch.setattr(cli, 'sp', sp)
+
+    assert cli.sh('exit 3', exit=False, quiet=True, isolate=True, timeout=5) == 3
