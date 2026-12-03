@@ -571,35 +571,42 @@ def run_jobs(ref, targets=None, all=False):
     signal.signal(signal.SIGINT, clean)
     signal.signal(signal.SIGTERM, clean)
 
-    code = run_job(target, '{{>ci-build.sh}}', ctx, logs)
-    if code != 0:
-        log.error('%s %s', target, ctx['uid'])
-        raise SystemExit(code)
-    codes.append((target, code))
+    def queued():
+        log.info('waiting for a free run slot: %s', ctx['uid'])
+        gh.post_status('build', ctx, logs, started=False)
 
-    jobs = {}
-    with futures.ThreadPoolExecutor() as pool:
-        target = 'www'
-        if target in targets:
-            targets.remove(target)
-            j = pool.submit(run_job, target, '{{>ci-www.sh}}', ctx, logs, True)
-            jobs[j] = target
+    # A run holds its slot from the build until its last job has ended.
+    slots = Path(conf['tmp_root']) / 'slots'
+    with lock.run_slot(slots, conf['max_runs'], waiting=queued):
+        code = run_job(target, '{{>ci-build.sh}}', ctx, logs)
+        if code != 0:
+            log.error('%s %s', target, ctx['uid'])
+            raise SystemExit(code)
+        codes.append((target, code))
 
-        for target in targets:
-            ctx = dict(ctx, db_host='localhost', testing=1)
-            inner = endpoint('{{>%s.sh}}' % target, expand=ctx)
-            c = dict(ctx, target=target, inner=inner)
-            j = pool.submit(run_job, target, '{{>ci-check.sh}}', c, logs, True)
-            jobs[j] = target
+        jobs = {}
+        with futures.ThreadPoolExecutor() as pool:
+            target = 'www'
+            if target in targets:
+                targets.remove(target)
+                j = pool.submit(run_job, target, '{{>ci-www.sh}}', ctx, logs, True)
+                jobs[j] = target
 
-    for f in futures.as_completed(jobs):
-        target = jobs[f]
-        try:
-            code = f.result()
-        except Exception as exc:
-            log.exception('%s ctx=%s', exc, pretty_json(ctx))
-        else:
-            codes.append((target, code))
+            for target in targets:
+                ctx = dict(ctx, db_host='localhost', testing=1)
+                inner = endpoint('{{>%s.sh}}' % target, expand=ctx)
+                c = dict(ctx, target=target, inner=inner)
+                j = pool.submit(run_job, target, '{{>ci-check.sh}}', c, logs, True)
+                jobs[j] = target
+
+        for f in futures.as_completed(jobs):
+            target = jobs[f]
+            try:
+                code = f.result()
+            except Exception as exc:
+                log.exception('%s ctx=%s', exc, pretty_json(ctx))
+            else:
+                codes.append((target, code))
 
     code = 1 if [i[1] for i in codes if i[1] != 0] else 0
     state = 'failure' if code else 'success'

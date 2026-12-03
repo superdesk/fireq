@@ -1,5 +1,6 @@
 import os
 import subprocess as sp
+import sys
 import threading
 import time
 
@@ -95,3 +96,60 @@ def test_wait_exit_times_out_for_a_live_process():
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_run_slot_takes_a_free_slot_and_frees_it(tmp_path):
+    from fireq.lock import run_slot
+
+    with run_slot(tmp_path, 2):
+        with run_slot(tmp_path, 2):
+            pass
+    with run_slot(tmp_path, 1):
+        pass
+
+
+def test_run_slot_waits_until_a_slot_is_free(tmp_path):
+    from fireq.lock import run_slot
+
+    events = []
+    release = threading.Event()
+
+    def first():
+        with run_slot(tmp_path, 1):
+            events.append('first in')
+            release.wait(10)
+            events.append('first out')
+
+    thread = threading.Thread(target=first)
+    thread.start()
+    while not events:
+        time.sleep(0.01)
+
+    def waiting():
+        events.append('second waits')
+        release.set()
+
+    with run_slot(tmp_path, 1, waiting=waiting, poll=0.05):
+        events.append('second in')
+    thread.join(10)
+
+    assert events == ['first in', 'second waits', 'first out', 'second in']
+
+
+def test_run_slot_is_freed_when_its_process_is_killed(tmp_path):
+    from fireq.lock import run_slot
+
+    code = (
+        'import sys, time; from pathlib import Path; from fireq.lock import run_slot\n'
+        'with run_slot(Path(sys.argv[1]), 1):\n'
+        '    print("in", flush=True); time.sleep(30)'
+    )
+    proc = sp.Popen([sys.executable, '-c', code, str(tmp_path)], stdout=sp.PIPE)
+    assert proc.stdout.readline().strip() == b'in'
+
+    waited = []
+    with run_slot(tmp_path, 1, waiting=lambda: (waited.append(1), proc.kill()), poll=0.05):
+        pass
+    proc.wait(10)
+
+    assert waited == [1]

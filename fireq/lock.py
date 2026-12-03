@@ -1,4 +1,5 @@
 import contextlib
+import fcntl
 import os
 import signal
 import socket
@@ -51,3 +52,34 @@ def kill_previous(name, timeout=180):
     finally:
         sock0.close()
         sock1.close()
+
+
+@contextlib.contextmanager
+def run_slot(path, limit, waiting=None, poll=5):
+    """Hold one of `limit` slots while the block runs, waiting for a free one.
+
+    A slot is an exclusive `flock` on a file in `path`. The kernel drops it
+    when the process exits, however it exits, so a killed run cannot leave a
+    slot taken. `waiting` is called once if no slot is free at first.
+    Waiting runs are not served in arrival order.
+    """
+    path.mkdir(parents=True, exist_ok=True)
+    notified = False
+    while True:
+        for i in range(limit):
+            fd = os.open(str(path / str(i)), os.O_CREAT | os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            try:
+                yield
+            finally:
+                os.close(fd)
+            return
+
+        if waiting and not notified:
+            waiting()
+            notified = True
+        time.sleep(poll)

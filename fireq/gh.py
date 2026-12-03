@@ -107,11 +107,11 @@ def post_status(target, ctx, logs, *, started=True, code=None, duration=None):
     desc = ''
     url = logs.url(target + '.log')
     if state == 'pending':
-        if target == 'build':
-            post_status('restart', ctx, logs, code=0)
-        elif not started:
+        if not started:
             desc = 'waiting for start'
             url = logs.url()
+        elif target == 'build':
+            post_status('restart', ctx, logs, code=0)
     else:
         desc = 'duration: %s' % duration if duration else ''
         url = url + '.htm'
