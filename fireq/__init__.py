@@ -27,7 +27,7 @@ def get_conf():
         ('domain', 'localhost'),
         ('e2e_chunks', 1),
         ('use_cpus', ''),
-        ('max_runs', 4),
+        ('max_runs', 10),
         ('job_timeout', 30),
         ('no_statuses', True),
         ('url_prefix', ''),
