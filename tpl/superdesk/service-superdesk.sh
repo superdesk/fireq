@@ -1,4 +1,7 @@
 . {{activate}}
+
+# Add the correct NodeJS version to PATH
+{{>build-node-version.sh}}
 printenv | grep -v ELASTIC_PORT > {{repo}}/.env
 
 cat <<"EOF" > /etc/systemd/system/{{name}}.service
