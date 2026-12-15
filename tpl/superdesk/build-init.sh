@@ -55,7 +55,10 @@ EOF
 {{/develop}}
 
 # configure git auth for private repos
+# xtrace is off for this line only: it would print the GitHub token into the build log.
+{ set +x; } 2>/dev/null
 git config --global http.https://github.com/.extraheader 'AUTHORIZATION: basic {{github_basic_credentials}}'
+set -x
 git config --global --add url.https://github.com/.insteadOf git@github.com:
 
 _activate

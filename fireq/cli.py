@@ -225,10 +225,9 @@ def endpoint(tpl, scope=None, *, tpldir=None, expand=None, header=True):
     # TODO: move superdesk based logic to separate file
     expand.update({
         'scope': scope.name,
-        'repo_remote': 'https://{github_access_token}@github.com/{repo}.git'.format(
-            github_access_token=conf["github_access_token"],
-            repo=scope.repo,
-        ),
+        # Authenticated by the git extraheader from build-init.sh, so the token
+        # stays out of build logs and the instance's .git/config.
+        'repo_remote': 'https://github.com/{repo}.git'.format(repo=scope.repo),
         'github_basic_credentials': base64.b64encode("{}:{}".format(
             "petrjasek",
             conf["github_access_token"],
